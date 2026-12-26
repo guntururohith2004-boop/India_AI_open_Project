@@ -28,7 +28,7 @@ class DispatchWorker:
 
     def __init__(self) -> None:
         self._queue: Optional[asyncio.Queue[int]] = None
-        self._worker_task: Optional[asyncio.Task] = None
+        self._worker_tasks: list[asyncio.Task] = []
         self._timeout_tasks: Dict[int, asyncio.Task] = {}
         self._running = False
         self._accept_lock: Optional[asyncio.Lock] = None
@@ -45,27 +45,37 @@ class DispatchWorker:
         self._queue = asyncio.Queue()
         self._accept_lock = asyncio.Lock()
         self._running = True
-        self._worker_task = asyncio.create_task(self._run_loop(), name="tomato-dispatch-worker")
-        # Recover any READY unassigned orders on startup
+        self._worker_tasks = [
+            asyncio.create_task(self._run_loop(), name=f"tomato-dispatch-worker-{i}")
+            for i in range(4)
+        ]
+        # Recover only recent READY unassigned orders on startup (skip stale historical rows)
+        cutoff = utcnow() - timedelta(minutes=15)
         with SessionLocal() as db:
             pending_orders = (
                 db.query(Order.id)
-                .filter(Order.status == "READY", Order.rider_id.is_(None))
+                .filter(
+                    Order.status == "READY",
+                    Order.rider_id.is_(None),
+                    Order.created_at >= cutoff,
+                )
+                .order_by(Order.id.desc())
                 .all()
             )
             for (oid,) in pending_orders:
                 await self.enqueue_order(oid)
-        logger.info("DispatchWorker started")
+        logger.info("DispatchWorker started (4 workers)")
 
     async def stop(self) -> None:
         self._running = False
-        if self._worker_task:
-            self._worker_task.cancel()
+        for wt in self._worker_tasks:
+            wt.cancel()
+        for wt in self._worker_tasks:
             try:
-                await self._worker_task
+                await wt
             except asyncio.CancelledError:
                 pass
-            self._worker_task = None
+        self._worker_tasks.clear()
         for task in list(self._timeout_tasks.values()):
             task.cancel()
         self._timeout_tasks.clear()
@@ -250,6 +260,9 @@ class DispatchWorker:
                     batch_group = grp
 
             if not chosen_rider:
+                # Stop retrying stale orders older than 10 minutes
+                if order.ready_at and (now - order.ready_at).total_seconds() > 600:
+                    return None, None
                 no_rider_count = (
                     db.query(OrderEvent)
                     .filter(
